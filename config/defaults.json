@@ -1,0 +1,32 @@
+{
+  "service": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "db_path": ":memory:",
+    "thermal_profile": "bell-h2-1450c"
+  },
+  "intake": {
+    "num_shards": 4,
+    "min_weight": 1e-6,
+    "max_temp_c": 2600.0,
+    "min_temp_c": 200.0
+  },
+  "normalization": {
+    "trim_fraction": 0.25,
+    "min_scale_eps": 1e-9
+  },
+  "optimization": {
+    "lr_max": 0.08,
+    "lr_min": 0.005,
+    "momentum": 0.85,
+    "max_steps": 64,
+    "max_grad_norm": 2.5,
+    "l2_decay": 0.0005
+  },
+  "drift_gate": {
+    "quarantine_z_threshold": 3.5,
+    "dewpoint_alarm_c": -35.0,
+    "softmax_temperature": 1.0,
+    "drift_alert_threshold": 0.45
+  }
+}
