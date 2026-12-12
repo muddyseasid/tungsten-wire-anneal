@@ -49,6 +49,30 @@ class VersionRecord:
 
 
 @dataclass(frozen=True)
+class QuarantinedSpoolRecord:
+    """Persisted audit row proving why a brittle spool was held out of the model."""
+
+    furnace_bell: str
+    spool_id: str
+    pass_seq: int
+    reason: str
+    detail: dict[str, Any]
+
+    @property
+    def canonical_key(self) -> tuple[str, str, int]:
+        return (self.furnace_bell, self.spool_id, self.pass_seq)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "furnace_bell": self.furnace_bell,
+            "spool_id": self.spool_id,
+            "pass_seq": self.pass_seq,
+            "reason": self.reason,
+            "detail": dict(sorted(self.detail.items())),
+        }
+
+
+@dataclass(frozen=True)
 class CommitRequest:
     """Transactional request to commit a processed spool micro-batch."""
 
@@ -64,6 +88,10 @@ class CommitRequest:
     thermal_profile: str = "bell-h2-1450c"
     expected_generation: int | None = None
     committed_ts: int | None = None
+    healthy_spool_count: int = 0
+    quarantined_spool_count: int = 0
+    quarantined_records: tuple[QuarantinedSpoolRecord, ...] = ()
+    sparse_sample_guard_triggered: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +105,9 @@ class CommitReceipt:
     replayed: bool
     spool_count: int
     payload_digest: str
+    healthy_spool_count: int = 0
+    quarantined_spool_count: int = 0
+    sparse_sample_guard_triggered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -128,6 +159,7 @@ class LedgerSnapshot:
     commit_count: int
     retraction_count: int
     recent_commits: tuple[dict[str, Any], ...]
+    quarantined_spool_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,4 +169,5 @@ class LedgerSnapshot:
             "commit_count": self.commit_count,
             "retraction_count": self.retraction_count,
             "recent_commits": list(self.recent_commits),
+            "quarantined_spool_count": self.quarantined_spool_count,
         }

@@ -43,6 +43,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batches", type=int, default=8, help="Number of micro-batches")
     bench_p.add_argument("--db-path", default=":memory:", help="SQLite ledger path")
 
+    admit_p = subparsers.add_parser("admission-check", help="Adjudicate a batch against time/memory/size budgets")
+    admit_p.add_argument("--batch-key", default="cli-admission-probe", help="Batch key for the audit record")
+    admit_p.add_argument("--spools", type=int, default=64, help="Candidate spool count to evaluate")
+    admit_p.add_argument("--db-path", default=":memory:", help="SQLite ledger path")
+
     fault_p = subparsers.add_parser("fault-replay", help="Run six-mode parity and fault-replay suite")
     fault_p.add_argument("--db-path", default=":memory:", help="SQLite ledger path")
 
@@ -105,6 +110,16 @@ def run_bench(items: int = 400, batches: int = 8, db_path: str = ":memory:") -> 
     return {"command": "bench", "metrics": metrics.to_dict()}
 
 
+def run_admission_check(batch_key: str, spools: int, db_path: str = ":memory:") -> dict:
+    """Evaluates a candidate batch size against configured resource budgets."""
+    orch = AnnealOrchestrator(_build_pipeline_config(db_path=db_path))
+    try:
+        decision = orch.admission_guard.evaluate(batch_key, spool_count=spools)
+        return {"command": "admission-check", "decision": decision.to_dict()}
+    finally:
+        orch.close()
+
+
 def run_fault_replay(db_path: str = ":memory:") -> dict:
     """Runs six-mode parity plus rollback, retraction, and concurrency checks."""
     service = WireParityBenchService()
@@ -126,6 +141,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = run_bench(items=args.items, batches=args.batches, db_path=args.db_path)
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
+
+    if args.command == "admission-check":
+        payload = run_admission_check(
+            batch_key=args.batch_key, spools=args.spools, db_path=args.db_path
+        )
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if payload["decision"]["admitted"] else 3
 
     if args.command == "fault-replay":
         payload = run_fault_replay(db_path=args.db_path)

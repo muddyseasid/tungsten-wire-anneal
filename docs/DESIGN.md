@@ -19,6 +19,9 @@ Cross-module communication is restricted exclusively to public contracts (`contr
 swaging_spool_intake          filament_ckpt_db
          │                           │
          ▼                           │
+batch_admission_guard                │
+         │                           │
+         ▼                           │
 ductility_shift_norm                 │
          │                           │
          ▼                           │
@@ -56,12 +59,19 @@ anneal_grad_step  brittle_drift_gate │
 ### 3.4 Version-Fenced Optimization & Drift Monitoring (`anneal_grad_step`, `brittle_drift_gate`)
 - `anneal_grad_step` stages micro-batch gradients in extended-precision `Decimal`, clips the L2 gradient norm, and applies momentum with a cosine-annealed learning rate schedule.
 - `brittle_drift_gate` evaluates per-bell embrittlement logits using max-shifted exponential normalization with negative exponent clamping so extreme positive or negative logits remain finite and sum to `1.0`. Bells exceeding dewpoint or dispersion thresholds are quarantined.
+- Spool-level brittle screening runs on cleaned **raw** records before normalization using robust median/MAD z-scores (with a population-std fallback when MAD degenerates and neutral zeros for fully constant cohorts). A brittle spool is held back on its own while healthy bell companions are released; because screening precedes the normalizer, the bad spool cannot shift anchors, scales, fold totals, the drift baseline, or formal weights.
+- The sparse-sample guard freezes the optimizer (no gradient step) when fewer than `min_healthy_spools` trustworthy spools survive, preventing unstable updates on thin samples while still committing the batch and its quarantine evidence.
 - Both modules enforce an active `version_id` fence. A rollback invocation atomically wipes uncommitted staged gradients, restores checkpoint weights/velocity, resets drift baselines, and clears rolled-back quarantine flags.
 
 ### 3.5 Transactional SQLite WAL Ledger (`filament_ckpt_db`)
 - Configured with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `BEGIN IMMEDIATE` write transactions.
 - Optimistic concurrency checks `expected_generation` on every commit, retraction, and rollback.
 - Idempotency checks `batch_key` against `payload_digest`: identical replays return the persisted receipt without side effects; mutated payloads under an existing `batch_key` raise a conflict error.
+- The `quarantined_spools` table durably records each held-back spool's canonical key, reason, robust z-scores, batch, version, and generation. Rollback past a version cascade-deletes later quarantine rows inside the same WAL transaction.
+
+### 3.6 Deterministic Batch Admission (`batch_admission_guard`)
+- A pure-stdlib guard adjudicates every incoming batch against a spool-count ceiling and linear time/memory cost models before any pipeline state is touched.
+- Rejected batches return a complete evidence list (limit name, observed value, configured limit) and raise `AdmissionRejectedError`, mapped to HTTP `422`; every verdict is appended to an in-memory audit trail for traceability.
 
 ## 4. Phase-2 Extension Hooks
 

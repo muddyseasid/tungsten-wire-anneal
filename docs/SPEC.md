@@ -41,15 +41,23 @@ Canonical sort key: `(furnace_bell, spool_id, pass_seq)`.
    - Wipe uncommitted staged gradients and restore weights/velocity/step in `anneal_grad_step`,
    - Restore drift baseline and clear post-`V` quarantine flags in `brittle_drift_gate`.
 10. **Bounded Memory Complexity**: Processing `N` records in streaming micro-batches MUST keep `tracemalloc` peak memory bounded linearly with batch/state size rather than quadratic blowup.
+11. **Spool-Level Brittle Isolation**: A single brittle-fracture spool (low elongation, local dewpoint excursion, or winding-tension spike) MUST be quarantined individually via robust median/MAD z-scores without quarantining its whole bell furnace; healthy companion spools on the same bell MUST still be released. Screening happens BEFORE normalization so a brittle spool cannot move anchors, fold totals, drift baseline, or formal model weights.
+12. **Durable Quarantine Audit**: Every quarantined spool MUST persist a `quarantined_spools` audit row (canonical key, reason, z-scores, batch, version, generation). A version rollback past `V` MUST cascade-delete quarantine rows newer than `V` and re-align the in-memory drift quarantine set with the surviving ledger rows.
+13. **Sparse-Sample Guard**: When fewer than `min_healthy_spools` trustworthy spools remain after screening, the gradient step MUST be skipped (weights, velocity, and step index frozen) while the batch and its quarantine evidence are still committed to the ledger.
+14. **Deterministic Batch Admission**: A batch exceeding `max_batch_spools`, `max_estimated_elapsed_ms`, or `max_estimated_peak_memory_kib` MUST be rejected before any model or ledger mutation. The rejection MUST return typed `AdmissionRejectedError` (HTTP `422`) with per-limit observed-vs-configured evidence, and every verdict (admit or reject) MUST be retained in an in-memory audit trail.
+15. **Post-Rollback Reconciliation & Constant-Condition Prediction**: A fresh fold over the surviving healthy spools after rollback MUST exactly match the live fold digest and mean elongation. Read-only prediction under the active model MUST be deterministic for identical inputs and invariant to a constant temperature-spectrum offset, and MUST never mutate ledger generation.
 
 ## 3. HTTP Contract Summary
 
 - `GET /healthz` -> `200 OK` JSON `{status, package, active_version, generation}`
 - `GET /routes` -> `200 OK` JSON `{routes: [...]}`
-- `POST /api/v1/spools/commit` -> `200 OK` (or `400`/`409` on validation/conflict)
-- `GET /api/v1/spools/ledger` -> `200 OK` JSON snapshot of active version, commits, retractions
+- `POST /api/v1/spools/commit` -> `200 OK` (or `400`/`409`/`422` on validation/conflict/admission rejection)
+- `GET /api/v1/spools/ledger` -> `200 OK` JSON snapshot of active version, commits, retractions, quarantine, admission audit
 - `POST /api/v1/spools/rollback` -> `200 OK` (or `400`/`404`/`409`)
 - `POST /api/v1/spools/parity` -> `200 OK` JSON six-mode parity audit report
+- `POST /api/v1/spools/predict` -> `200 OK` JSON read-only elongation predictions and residuals
+- `POST /api/v1/spools/reconcile` -> `200 OK` JSON post-rollback quarantine-set and fold alignment report
+- `GET /api/v1/spools/quarantine` -> `200 OK` JSON persisted brittle-spool quarantine evidence
 
 ## 4. Phase-2 Evolution Boundaries
 

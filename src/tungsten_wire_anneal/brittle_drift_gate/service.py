@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal, localcontext
 import math
 from typing import Mapping, Sequence
@@ -12,9 +13,11 @@ from tungsten_wire_anneal.brittle_drift_gate.contracts import (
     DriftConfig,
     DriftGateDecision,
     DriftSnapshot,
+    SpoolQuarantineRecord,
     ThermalFenceError,
 )
 from tungsten_wire_anneal.ductility_shift_norm.contracts import NormalizedSpool
+from tungsten_wire_anneal.swaging_spool_intake.contracts import CleanedSpoolRecord
 
 
 class BrittleDriftGateService:
@@ -33,6 +36,7 @@ class BrittleDriftGateService:
         self._thermal_profile = thermal_profile
         self._baseline_by_bell: dict[str, float] = {}
         self._quarantined_bells: set[str] = set()
+        self._quarantined_spool_keys: set[tuple[str, str, int]] = set()
         self._evaluation_count = 0
 
     @property
@@ -43,6 +47,10 @@ class BrittleDriftGateService:
     def thermal_profile(self) -> str:
         return self._thermal_profile
 
+    @property
+    def quarantined_spool_keys(self) -> frozenset[tuple[str, str, int]]:
+        return frozenset(self._quarantined_spool_keys)
+
     def snapshot(self) -> DriftSnapshot:
         return DriftSnapshot(
             active_version=self._active_version,
@@ -50,6 +58,9 @@ class BrittleDriftGateService:
             baseline_by_bell=dict(sorted(self._baseline_by_bell.items())),
             quarantined_bells=tuple(sorted(self._quarantined_bells)),
             evaluation_count=self._evaluation_count,
+            quarantined_spool_keys=tuple(
+                f"{bell}:{spool}:{seq}" for bell, spool, seq in sorted(self._quarantined_spool_keys)
+            ),
         )
 
     def compute_shifted_bell_weights(self, raw_logits: Mapping[str, float]) -> dict[str, float]:
@@ -212,14 +223,187 @@ class BrittleDriftGateService:
             updated_baseline=dict(sorted(self._baseline_by_bell.items())),
         )
 
+    @staticmethod
+    def _robust_z_scores(values: Sequence[float]) -> list[float]:
+        """Median/MAD robust z-scores so a single outlier cannot mask itself.
+
+        A lone brittle spool inflates the ordinary standard deviation and
+        compresses its own z-score. The median absolute deviation is resistant
+        to that single-point contamination; when the MAD degenerates because a
+        majority of values is identical, a population-standard-deviation
+        fallback still separates a lone excursion, and a fully constant cohort
+        collapses to neutral zero scores to avoid false positives.
+        """
+        n = len(values)
+        if n == 0:
+            return []
+        ordered = sorted(values)
+        mid = n // 2
+        if n % 2:
+            median = ordered[mid]
+        else:
+            median = (ordered[mid - 1] + ordered[mid]) / 2.0
+        deviations = sorted(abs(v - median) for v in values)
+        d_mid = n // 2
+        if n % 2:
+            mad = deviations[d_mid]
+        else:
+            mad = (deviations[d_mid - 1] + deviations[d_mid]) / 2.0
+        if mad <= 0.0:
+            # MAD degenerates when a majority shares one value; fall back to the
+            # population standard deviation, which still separates a lone excursion.
+            std = math.sqrt(math.fsum((v - median) * (v - median) for v in values) / n)
+            if std <= 0.0:
+                return [0.0] * n
+            return [round((v - median) / std, 12) for v in values]
+        robust_scale = 1.4826 * mad
+        return [round((v - median) / robust_scale, 12) for v in values]
+
+    def screen_spools(
+        self,
+        spools: Sequence[NormalizedSpool],
+        decision: DriftGateDecision,
+    ) -> tuple[tuple[NormalizedSpool, ...], tuple[SpoolQuarantineRecord, ...]]:
+        """Identifies individual brittle spools without quarantining whole bells.
+
+        Spools from fully quarantined bells are always held back. Within each
+        remaining bell cohort, robust median/MAD z-scores flag low elongation,
+        dewpoint excursions, and tension spikes independently so healthy
+        companions on the same bell can still be released.
+        """
+        blocked_bells = set(decision.quarantined_bells)
+        by_bell: dict[str, list[NormalizedSpool]] = {}
+        for spool in sorted(spools, key=lambda s: s.canonical_key()):
+            by_bell.setdefault(spool.furnace_bell, []).append(spool)
+
+        quarantined: list[SpoolQuarantineRecord] = []
+        healthy: list[NormalizedSpool] = []
+        for bell in sorted(by_bell):
+            cohort = by_bell[bell]
+            if bell in blocked_bells:
+                for spool in cohort:
+                    rec = SpoolQuarantineRecord(
+                        bell, spool.spool_id, spool.pass_seq,
+                        "bell_level_quarantine", spool.elongation_pct, 0.0, 0.0, 0.0,
+                    )
+                    quarantined.append(rec)
+                    self._quarantined_spool_keys.add(rec.canonical_key())
+                continue
+
+            ordered = sorted(cohort, key=lambda s: s.canonical_key())
+            z_elong_map = self._robust_z_scores([s.elongation_pct for s in ordered])
+            z_dew_map = self._robust_z_scores([s.raw_features[1] for s in ordered])
+            z_tens_map = self._robust_z_scores([s.raw_features[3] for s in ordered])
+
+            for spool, z_elong, z_dew, z_tens in zip(ordered, z_elong_map, z_dew_map, z_tens_map):
+                reason: str | None = None
+                if z_elong <= -self._config.spool_elongation_drop_z:
+                    reason = "brittle_elongation_collapse"
+                elif z_dew >= self._config.spool_dewpoint_excursion_z:
+                    reason = "local_dewpoint_excursion"
+                elif z_tens >= self._config.spool_tension_spike_z:
+                    reason = "winding_tension_spike"
+
+                if reason is None:
+                    healthy.append(spool)
+                    continue
+                rec = SpoolQuarantineRecord(
+                    bell, spool.spool_id, spool.pass_seq, reason,
+                    spool.elongation_pct, z_elong, z_dew, z_tens,
+                )
+                quarantined.append(rec)
+                self._quarantined_spool_keys.add(rec.canonical_key())
+
+        return tuple(sorted(healthy, key=lambda s: s.canonical_key())), tuple(
+            sorted(quarantined, key=lambda r: r.canonical_key())
+        )
+
+    def screen_cleaned_records(
+        self,
+        records: Sequence[CleanedSpoolRecord],
+        blocked_bells: frozenset[str] | set[str] | tuple[str, ...] = (),
+    ) -> tuple[tuple[CleanedSpoolRecord, ...], tuple[SpoolQuarantineRecord, ...]]:
+        """Robust spool screening on cleaned raw records *before* normalization.
+
+        Screening upstream of the normalizer guarantees a brittle spool cannot
+        move trimmed midpoint anchors, scales, fold totals, or gradients.
+        """
+        blocked = set(blocked_bells)
+        by_bell: dict[str, list[CleanedSpoolRecord]] = {}
+        for rec in sorted(records, key=lambda r: r.canonical_key()):
+            by_bell.setdefault(rec.furnace_bell, []).append(rec)
+
+        quarantined: list[SpoolQuarantineRecord] = []
+        healthy: list[CleanedSpoolRecord] = []
+        for bell in sorted(by_bell):
+            cohort = by_bell[bell]
+            if bell in blocked:
+                for rec in cohort:
+                    q = SpoolQuarantineRecord(
+                        bell, rec.spool_id, rec.pass_seq,
+                        "bell_level_quarantine", rec.elongation_pct, 0.0, 0.0, 0.0,
+                    )
+                    quarantined.append(q)
+                    self._quarantined_spool_keys.add(q.canonical_key())
+                continue
+
+            ordered = sorted(cohort, key=lambda r: r.canonical_key())
+            z_elong_map = self._robust_z_scores([r.elongation_pct for r in ordered])
+            z_dew_map = self._robust_z_scores([r.features[1] for r in ordered])
+            z_tens_map = self._robust_z_scores([r.features[3] for r in ordered])
+
+            for rec, z_elong, z_dew, z_tens in zip(ordered, z_elong_map, z_dew_map, z_tens_map):
+                reason: str | None = None
+                if z_elong <= -self._config.spool_elongation_drop_z:
+                    reason = "brittle_elongation_collapse"
+                elif z_dew >= self._config.spool_dewpoint_excursion_z:
+                    reason = "local_dewpoint_excursion"
+                elif z_tens >= self._config.spool_tension_spike_z:
+                    reason = "winding_tension_spike"
+                if reason is None:
+                    healthy.append(rec)
+                    continue
+                q = SpoolQuarantineRecord(
+                    bell, rec.spool_id, rec.pass_seq, reason,
+                    rec.elongation_pct, z_elong, z_dew, z_tens,
+                )
+                quarantined.append(q)
+                self._quarantined_spool_keys.add(q.canonical_key())
+
+        return tuple(sorted(healthy, key=lambda r: r.canonical_key())), tuple(
+            sorted(quarantined, key=lambda r: r.canonical_key())
+        )
+
+    def apply_spool_screening(
+        self,
+        spools: Sequence[NormalizedSpool],
+        decision: DriftGateDecision,
+    ) -> tuple[DriftGateDecision, tuple[NormalizedSpool, ...]]:
+        """Augments a bell-level decision with spool quarantine and sparse guard."""
+        healthy, quarantined = self.screen_spools(spools, decision)
+        sparse = len(healthy) < self._config.min_healthy_spools
+        annotated = replace(
+            decision,
+            quarantined_spools=tuple(sorted(quarantined, key=lambda r: r.canonical_key())),
+            healthy_spool_count=len(healthy),
+            quarantined_spool_count=len(quarantined),
+            sparse_sample_guard_triggered=sparse,
+        )
+        return annotated, healthy
+
     def filter_healthy_spools(
         self,
         spools: Sequence[NormalizedSpool],
         decision: DriftGateDecision,
     ) -> tuple[NormalizedSpool, ...]:
-        """Excludes spools originating from quarantined bell furnaces."""
-        blocked = set(decision.quarantined_bells)
-        return tuple(s for s in spools if s.furnace_bell not in blocked)
+        """Excludes spools from quarantined bells and individually flagged brittle spools."""
+        blocked_bells = set(decision.quarantined_bells)
+        blocked_spools = {r.canonical_key() for r in decision.quarantined_spools}
+        return tuple(
+            s
+            for s in sorted(spools, key=lambda r: r.canonical_key())
+            if s.furnace_bell not in blocked_bells and s.canonical_key() not in blocked_spools
+        )
 
     def reset_to_version(
         self,
@@ -234,4 +418,14 @@ class BrittleDriftGateService:
             str(k): float(v) for k, v in sorted(restored_baseline.items())
         }
         self._quarantined_bells.clear()
+        self._quarantined_spool_keys.clear()
         return self.snapshot()
+
+    def restore_quarantined_spool_keys(
+        self,
+        keys: Sequence[tuple[str, str, int]],
+    ) -> frozenset[tuple[str, str, int]]:
+        """Re-admits durable quarantine evidence after a version fence or rollback."""
+        for bell, spool, seq in keys:
+            self._quarantined_spool_keys.add((str(bell), str(spool), int(seq)))
+        return self.quarantined_spool_keys

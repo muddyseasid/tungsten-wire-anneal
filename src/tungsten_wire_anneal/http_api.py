@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from tungsten_wire_anneal.anneal_grad_step.contracts import VersionFenceError
+from tungsten_wire_anneal.batch_admission_guard.contracts import AdmissionRejectedError
 from tungsten_wire_anneal.brittle_drift_gate.contracts import ThermalFenceError
 from tungsten_wire_anneal.filament_ckpt_db.contracts import (
     BatchNotFoundError,
@@ -22,10 +23,13 @@ from tungsten_wire_anneal.swaging_spool_intake.contracts import RawSpoolTelemetr
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "description": "Service health and active version"},
     {"method": "GET", "path": "/routes", "description": "Available API routes"},
-    {"method": "POST", "path": "/api/v1/spools/commit", "description": "Commit spool micro-batch"},
-    {"method": "GET", "path": "/api/v1/spools/ledger", "description": "Inspect checkpoint ledger"},
+    {"method": "POST", "path": "/api/v1/spools/commit", "description": "Commit spool micro-batch with admission gate and brittle-spool quarantine"},
+    {"method": "GET", "path": "/api/v1/spools/ledger", "description": "Inspect checkpoint ledger and quarantine audit"},
     {"method": "POST", "path": "/api/v1/spools/rollback", "description": "Rollback active version"},
     {"method": "POST", "path": "/api/v1/spools/parity", "description": "Run six-mode parity audit"},
+    {"method": "POST", "path": "/api/v1/spools/predict", "description": "Read-only elongation predictions under the active model"},
+    {"method": "POST", "path": "/api/v1/spools/reconcile", "description": "Reconcile post-rollback ledger quarantine and constant-condition folds"},
+    {"method": "GET", "path": "/api/v1/spools/quarantine", "description": "List persisted brittle-spool quarantine evidence"},
 )
 
 
@@ -75,6 +79,19 @@ class AnnealRequestDispatcher:
                 payload = self._decode_json(body_bytes) if body_bytes.strip() else {}
                 return self._handle_parity(payload)
 
+            if verb == "POST" and path == "/api/v1/spools/predict":
+                payload = self._decode_json(body_bytes)
+                return self._handle_predict(payload)
+
+            if verb == "POST" and path == "/api/v1/spools/reconcile":
+                payload = self._decode_json(body_bytes)
+                return self._handle_reconcile(payload)
+
+            if verb == "GET" and path == "/api/v1/spools/quarantine":
+                return int(HTTPStatus.OK), {
+                    "quarantined_spools": list(self._orchestrator.db.list_quarantined_spools())
+                }
+
             return int(HTTPStatus.NOT_FOUND), {
                 "error": "route_not_found",
                 "method": verb,
@@ -82,6 +99,8 @@ class AnnealRequestDispatcher:
             }
         except (GenerationConflictError, BatchPayloadConflictError, VersionFenceError, ThermalFenceError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": type(exc).__name__, "detail": str(exc)}
+        except AdmissionRejectedError as exc:
+            return int(HTTPStatus.UNPROCESSABLE_ENTITY), {"error": type(exc).__name__, "detail": str(exc)}
         except (VersionNotFoundError, BatchNotFoundError) as exc:
             return int(HTTPStatus.NOT_FOUND), {"error": type(exc).__name__, "detail": str(exc)}
         except (ValueError, KeyError, TypeError) as exc:
@@ -115,7 +134,27 @@ class AnnealRequestDispatcher:
             expected_generation=exp_gen_val,
             thermal_profile=None if thermal_profile is None else str(thermal_profile),
         )
+        if not result.get("admitted", True):
+            return int(HTTPStatus.UNPROCESSABLE_ENTITY), result
         return int(HTTPStatus.OK), result
+
+    def _handle_predict(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cutoff_ts = int(payload["cutoff_ts"])
+        raw_items = payload.get("records", [])
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("'records' must be a non-empty list of telemetry objects")
+        records = [RawSpoolTelemetry.from_dict(item) for item in raw_items]
+        return int(HTTPStatus.OK), self._orchestrator.predict_records(records, cutoff_ts=cutoff_ts)
+
+    def _handle_reconcile(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        batch_keys = payload.get("batch_keys", [])
+        if not isinstance(batch_keys, list) or not batch_keys:
+            raise ValueError("'batch_keys' must be a non-empty list of committed batch keys")
+        cutoff_ts = int(payload.get("cutoff_ts", 1733800000))
+        report = self._orchestrator.reconcile_historical_batches(
+            [str(k) for k in batch_keys], cutoff_ts=cutoff_ts
+        )
+        return int(HTTPStatus.OK), report
 
     def _handle_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         target_version = int(payload["target_version"])

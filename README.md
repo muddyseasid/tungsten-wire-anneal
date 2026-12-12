@@ -32,6 +32,9 @@ PYTHONPATH=src python3 -m tungsten_wire_anneal fault-replay
 # Throughput, P95 batch latency, and tracemalloc peak memory benchmark
 PYTHONPATH=src python3 -m tungsten_wire_anneal bench --items 600 --batches 12
 
+# Deterministic admission adjudication (exit 3 when the batch exceeds budgets)
+PYTHONPATH=src python3 -m tungsten_wire_anneal admission-check --spools 5000
+
 # Start the local HTTP service on port 8000
 PYTHONPATH=src python3 -m tungsten_wire_anneal serve --host 127.0.0.1 --port 8000
 ```
@@ -40,14 +43,15 @@ PYTHONPATH=src python3 -m tungsten_wire_anneal serve --host 127.0.0.1 --port 800
 
 In fine tungsten filament production, rotary-swaged rods undergo multi-pass die drawing followed by high-temperature annealing inside hydrogen-atmosphere bell furnaces near `1450°C`. Spool telemetry arrives asynchronously across multiple bell chambers, frequently containing leader-wire padding rows, out-of-order passes, late-arriving sensor records, and small thermal deviations riding on high baseline temperatures.
 
-The codebase is organized into seven isolated subpackages under `src/tungsten_wire_anneal/`:
+The codebase is organized into eight isolated subpackages under `src/tungsten_wire_anneal/`:
 
 - `swaging_spool_intake`: Telemetry validation, causal furnace-cycle timestamp cutoff, leader-wire padding mask and non-finite filtering, and canonical `(furnace_bell, spool_id, pass_seq)` sharding.
+- `batch_admission_guard`: Deterministic size/time/memory budget adjudication that rejects over-budget large annealing batches with per-limit audit evidence before any model or ledger mutation.
 - `ductility_shift_norm`: Trimmed midpoint-anchored feature standardization resilient to high baseline offsets, zero-variance cohorts, and empty bell chambers.
 - `bell_furnace_sum`: Extended-precision (`prec=30`) compensated decimal reduction over canonical sorted spool keys with exact shard merging and late-spool retraction deltas.
 - `anneal_grad_step`: Momentum and cosine-decay tensile elongation gradient step with L2 norm clipping, version fencing, and atomic staged-buffer reset on rollback.
-- `brittle_drift_gate`: Cross-batch recrystallization embrittlement drift monitor, bounded max-shifted exponential bell weighting, outlier bell quarantine, and thermal-profile version fencing.
-- `filament_ckpt_db`: SQLite WAL checkpoint ledger (`filament_versions`, `spool_commits`, `retracted_spools`) with `BEGIN IMMEDIATE` optimistic generation checks, idempotent batch replay/conflict handling, late retraction, and transactional version rollback.
+- `brittle_drift_gate`: Cross-batch recrystallization embrittlement drift monitor, bounded max-shifted exponential bell weighting, bell-level quarantine, and robust median/MAD spool-level brittle-fracture screening plus a sparse-sample guard.
+- `filament_ckpt_db`: SQLite WAL checkpoint ledger (`filament_versions`, `spool_commits`, `quarantined_spools`, `retracted_spools`) with `BEGIN IMMEDIATE` optimistic generation checks, idempotent batch replay/conflict handling, durable quarantine audit, late retraction, and transactional version rollback.
 - `wire_parity_bench`: Six-mode execution parity verifier (`single`, `micro`, `full`, `shuffled`, `sharded`, `padded`), fault-replay suite, and bounded-memory benchmark runner.
 
 Top-level orchestration lives in `pipeline.py`, `http_api.py`, and `cli.py`.
@@ -58,10 +62,13 @@ Top-level orchestration lives in `pipeline.py`, `http_api.py`, and `cli.py`.
 | --- | --- | --- |
 | `GET` | `/healthz` | Service liveness, active version, and optimistic generation |
 | `GET` | `/routes` | JSON index of supported routes |
-| `POST` | `/api/v1/spools/commit` | Ingest and commit a spool telemetry micro-batch with idempotent `batch_key` |
-| `GET` | `/api/v1/spools/ledger` | Inspect active version, weights, drift baseline, and recent commits |
+| `POST` | `/api/v1/spools/commit` | Ingest and commit a spool telemetry micro-batch with admission gate and spool quarantine (`422` with evidence when over budget) |
+| `GET` | `/api/v1/spools/ledger` | Inspect active version, weights, drift baseline, quarantine audit, and recent commits |
 | `POST` | `/api/v1/spools/rollback` | Roll back the ledger and atomically fence downstream norm/gradient/drift state |
 | `POST` | `/api/v1/spools/parity` | Execute six-mode execution parity verification on provided or sample records |
+| `POST` | `/api/v1/spools/predict` | Read-only tensile elongation predictions and residuals under the active model |
+| `POST` | `/api/v1/spools/reconcile` | Reconcile post-rollback quarantine sets and constant-condition folds |
+| `GET` | `/api/v1/spools/quarantine` | List persisted brittle-spool quarantine evidence |
 
 ## Configuration & Phase-2 Roadmap
 

@@ -20,6 +20,41 @@ class DriftConfig:
     drift_alert_threshold: float = 0.45
     baseline_ema_alpha: float = 0.25
     exp_floor: float = -700.0
+    # Spool-level brittle-fracture screening (per-spool z-scores inside a bell cohort).
+    spool_elongation_drop_z: float = 2.5
+    spool_dewpoint_excursion_z: float = 2.5
+    spool_tension_spike_z: float = 3.0
+    # Minimum healthy spools retained before a gradient step is permitted.
+    min_healthy_spools: int = 2
+
+
+@dataclass(frozen=True)
+class SpoolQuarantineRecord:
+    """Evidence for one brittle spool held back from formal model updates."""
+
+    furnace_bell: str
+    spool_id: str
+    pass_seq: int
+    reason: str
+    elongation_pct: float
+    z_elongation: float
+    z_dewpoint: float
+    z_tension: float
+
+    def canonical_key(self) -> tuple[str, str, int]:
+        return (self.furnace_bell, self.spool_id, self.pass_seq)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "furnace_bell": self.furnace_bell,
+            "spool_id": self.spool_id,
+            "pass_seq": self.pass_seq,
+            "reason": self.reason,
+            "elongation_pct": self.elongation_pct,
+            "z_elongation": self.z_elongation,
+            "z_dewpoint": self.z_dewpoint,
+            "z_tension": self.z_tension,
+        }
 
 
 @dataclass(frozen=True)
@@ -60,6 +95,10 @@ class DriftGateDecision:
     healthy_bells: tuple[str, ...]
     bell_scores: dict[str, BellRiskScore]
     updated_baseline: dict[str, float]
+    quarantined_spools: tuple[SpoolQuarantineRecord, ...] = ()
+    healthy_spool_count: int = 0
+    quarantined_spool_count: int = 0
+    sparse_sample_guard_triggered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +112,10 @@ class DriftGateDecision:
                 bell: self.bell_scores[bell].to_dict() for bell in sorted(self.bell_scores.keys())
             },
             "updated_baseline": dict(sorted(self.updated_baseline.items())),
+            "quarantined_spools": [s.to_dict() for s in self.quarantined_spools],
+            "healthy_spool_count": self.healthy_spool_count,
+            "quarantined_spool_count": self.quarantined_spool_count,
+            "sparse_sample_guard_triggered": self.sparse_sample_guard_triggered,
         }
 
 
@@ -85,6 +128,7 @@ class DriftSnapshot:
     baseline_by_bell: dict[str, float]
     quarantined_bells: tuple[str, ...]
     evaluation_count: int
+    quarantined_spool_keys: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,4 +137,5 @@ class DriftSnapshot:
             "baseline_by_bell": dict(sorted(self.baseline_by_bell.items())),
             "quarantined_bells": list(self.quarantined_bells),
             "evaluation_count": self.evaluation_count,
+            "quarantined_spool_keys": list(self.quarantined_spool_keys),
         }

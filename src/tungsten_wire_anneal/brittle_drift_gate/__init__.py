@@ -5,6 +5,7 @@ from tungsten_wire_anneal.brittle_drift_gate.contracts import (
     DriftConfig,
     DriftGateDecision,
     DriftSnapshot,
+    SpoolQuarantineRecord,
     ThermalFenceError,
 )
 from tungsten_wire_anneal.brittle_drift_gate.service import BrittleDriftGateService
@@ -15,5 +16,6 @@ __all__ = [
     "BellRiskScore",
     "DriftGateDecision",
     "DriftSnapshot",
+    "SpoolQuarantineRecord",
     "BrittleDriftGateService",
 ]

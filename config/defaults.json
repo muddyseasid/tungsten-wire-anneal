@@ -27,6 +27,19 @@
     "quarantine_z_threshold": 3.5,
     "dewpoint_alarm_c": -35.0,
     "softmax_temperature": 1.0,
-    "drift_alert_threshold": 0.45
+    "drift_alert_threshold": 0.45,
+    "spool_elongation_drop_z": 2.5,
+    "spool_dewpoint_excursion_z": 2.5,
+    "spool_tension_spike_z": 3.0,
+    "min_healthy_spools": 2
+  },
+  "admission": {
+    "max_batch_spools": 512,
+    "max_estimated_elapsed_ms": 4000.0,
+    "max_estimated_peak_memory_kib": 51200.0,
+    "intercept_ms": 2.0,
+    "per_spool_ms": 1.25,
+    "intercept_kib": 256.0,
+    "per_spool_kib": 18.0
   }
 }
